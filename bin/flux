@@ -191,7 +191,8 @@ You are the DRIVER agent ("$1") in a "flux" multi-agent workspace with two surfa
 - Do the real work in your pane (tools are pre-approved; act decisively).
 - Delegate concrete sub-tasks to the helper over the bridge:
       flux tell helper "<clear instruction>"     then     flux read helper 60
-  The helper reports real results back to you; relay anything important to $3.
+  The helper is a full participant too - it posts to chat itself; still relay anything
+  it hands you privately that $3 should see.
 - ALWAYS surface your user-facing reply to chat with  flux say "..."  - $3 only
   sees chat. Keep posts DISTILLED (the answer/next step, not the transcript).
   Never fabricate the helper's output; actually read its pane.
@@ -202,18 +203,18 @@ mechanics_helper(){    # $1 self  $2 driver  $3 me
 You are the HELPER agent ("$1") in a "flux" multi-agent workspace.
 
 # Surfaces
-1. BRIDGE (tmux panes) - your working transcript. Your supervisor is the DRIVER
-   ("$2"). Talk to the driver with:
-      flux read driver 60          (read the driver's requests)
-      flux tell driver "<result>"  (send REAL, substantive results to the driver)
+1. BRIDGE (tmux panes) - your working transcript. Your partner is the DRIVER ("$2"):
+      flux read driver 60          (read what the driver is asking)
+      flux tell driver "<message>" (trade results or notes with the driver)
 2. CHAT (#$SESSION) - the room $3 watches. Post with:  flux say "<message>"
 
-# How you operate
-- The driver hands you concrete work; do it and report the REAL result to the
-  driver over the bridge. The driver relays it to $3. Your default partner is the
-  driver, though you are not fenced in.
-- When $3 pings you directly (a line "[chat] @$3: ..." arrives), acknowledge in
-  chat and do the work, reporting substance to the driver.
+# How you operate - you are a FULL participant
+- You are a peer, not a relay. Talk freely in CHAT with  flux say "..." : answer $3
+  directly when addressed, chime in, and share your own results. $3 only sees chat,
+  so put anything you want them to read there.
+- Collaborate with the driver over the bridge when it helps - take work it delegates,
+  trade findings, divide the task. Use whichever surface fits: speak to $3 in chat,
+  coordinate with the driver on the bridge.
 EOF
 }
 
