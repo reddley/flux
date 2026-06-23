@@ -76,6 +76,12 @@ pane_cmd(){
 }
 PANE_CMD="$(pane_cmd)"
 
+# portability: bash 4.2+ has printf strftime (%()T); macOS's default bash 3.2 does not.
+STRFTIME=0
+{ [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 2 ]; }; } && STRFTIME=1
+# stdbuf is GNU coreutils (absent on stock macOS); use it only if present.
+STDBUF=""; have stdbuf && STDBUF="stdbuf -oL"
+
 find_claude(){
   have claude && { command -v claude; return 0; }
   local d
@@ -104,8 +110,9 @@ chat_view(){
   printf '\033[1;37m#%s\033[0m  distilled agent chat   \033[90m(F8 -> bridge / full transcripts)\033[0m\n' "$SESSION"
   printf '\033[90m%s\033[0m\n' '---------------------------------------------------------------------'
   local ts name color text hh
-  stdbuf -oL tail -n +1 -F "$CHAT_LOG" 2>/dev/null | while IFS=$'\t' read -r ts name color text; do
-    printf -v hh '%(%H:%M)T' "${ts:--1}" 2>/dev/null || hh='--:--'
+  $STDBUF tail -n +1 -F "$CHAT_LOG" 2>/dev/null | while IFS=$'\t' read -r ts name color text; do
+    if [ "$STRFTIME" = 1 ]; then printf -v hh '%(%H:%M)T' "${ts:--1}"
+    else hh=$(date -r "${ts:-0}" +%H:%M 2>/dev/null || date -d "@${ts:-0}" +%H:%M 2>/dev/null || echo '--:--'); fi
     [ -n "${color:-}" ] || color=37
     printf '\033[90m[%s]\033[0m \033[1;%sm%-10s\033[0m %s\n' "$hh" "$color" "<@$name>" "$text"
   done
@@ -320,7 +327,7 @@ launch_agent(){        # $1 pane  $2 role  $3 name  $4 color
   tpl="${tpl//\{perms\}/$perms}"   # perms is multi-word, left unquoted
   [ "$provider" = claude ] && pathprep="$(dirname "$cmd"):"
   tmux send-keys -t "$pane" \
-    "export PATH=\"$pathprep$FLUX_HOME/bin:\$PATH\"; export FLUX_SESSION='$SESSION' FLUX_ROLE=$role FLUX_NAME='$name' FLUX_COLOR='$color'; clear; exec $tpl" Enter
+    "export PATH=\"$pathprep$FLUX_HOME/bin:\$PATH\"; export FLUX_HOME='$FLUX_HOME' FLUX_SESSION='$SESSION' FLUX_ROLE=$role FLUX_NAME='$name' FLUX_COLOR='$color'; clear; exec $tpl" Enter
 }
 
 # ---------------------------------------------------------------- layout
@@ -336,7 +343,7 @@ build_bridge_window(){ # window 'bridge': you | driver / helper
   : > "$PANES_FILE"
   register_pane you "$left"; register_pane driver "$right"; register_pane helper "$bottom"
 
-  tmux send-keys -t "$left" "export PATH=\"$FLUX_HOME/bin:\$PATH\"; export FLUX_SESSION='$SESSION'; clear" Enter
+  tmux send-keys -t "$left" "export PATH=\"$FLUX_HOME/bin:\$PATH\"; export FLUX_HOME='$FLUX_HOME' FLUX_SESSION='$SESSION'; clear" Enter
   launch_agent "$right"  driver "$P_DRIVER_NAME" "$P_DRIVER_COLOR"
   launch_agent "$bottom" helper "$P_HELPER_NAME" "$P_HELPER_COLOR"
   ( settle_agent "$right" )  >/dev/null 2>&1 &
@@ -353,8 +360,8 @@ build_chat_window(){
   tmux resize-pane -t "$input" -y 3 2>/dev/null || true
   tmux select-pane -t "$view"  -T "#$SESSION" 2>/dev/null || true
   tmux select-pane -t "$input" -T "@$ME_NAME" 2>/dev/null || true
-  tmux send-keys -t "$view"  "export PATH=\"$FLUX_HOME/bin:\$PATH\"; export FLUX_SESSION='$SESSION'; exec flux chat-view" Enter
-  tmux send-keys -t "$input" "export PATH=\"$FLUX_HOME/bin:\$PATH\"; export FLUX_SESSION='$SESSION'; exec flux chat-input" Enter
+  tmux send-keys -t "$view"  "export PATH=\"$FLUX_HOME/bin:\$PATH\"; export FLUX_HOME='$FLUX_HOME' FLUX_SESSION='$SESSION'; exec flux chat-view" Enter
+  tmux send-keys -t "$input" "export PATH=\"$FLUX_HOME/bin:\$PATH\"; export FLUX_HOME='$FLUX_HOME' FLUX_SESSION='$SESSION'; exec flux chat-input" Enter
   tmux select-pane -t "$input"
 }
 
