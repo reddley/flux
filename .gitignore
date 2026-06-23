@@ -1,0 +1,18 @@
+# flux runtime state is never committed (lives in ~/.flux/run)
+run/
+*.log
+session.*.conf
+panes.*
+
+# local agent/session tooling that may appear in a working tree
+.remember/
+.claude/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+.idea/
+.vscode/

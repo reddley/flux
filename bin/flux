@@ -1,0 +1,494 @@
+#!/usr/bin/env bash
+# flux - parallel Claude agents in a tmux bridge, with an IRC-style chat room.
+#
+# Works on:  Linux/macOS (tmux) . WSL (tmux) . Windows (psmux + Git Bash)
+#
+# Layout:
+#   bridge view : you (left) | driver (top-right) / helper (bottom-right)
+#   chat view   : an IRC-style room - you post, agents post DISTILLED replies,
+#                 your input box pinned at the very bottom.   F8 toggles views.
+#
+# Usage:
+#   flux [--persona <name>]            start on the bridge view
+#   flux --chat [--persona <name>]     start on the chat view
+#   flux --persona list                list installed personas
+#   flux me [<name>]                   show / set your chat handle
+#   flux kill                          tear down the workspace
+#   flux say  <text>                   (agents) post to chat as your persona
+#   flux tell <role> <text>            (agents) message another pane + Enter
+#   flux read <role> [lines]           (agents) read another pane
+#   flux list | resolve <role>         introspection
+#
+# Models : driver defaults to opus, helper to sonnet.
+#          --model=<m> (both), or env FLUX_MODEL / FLUX_MODEL_DRIVER / FLUX_MODEL_HELPER.
+# Perms  : agents run --dangerously-skip-permissions; soften with FLUX_PERMS.
+# You    : set your chat handle at install, with `flux me <name>`, `/me <name>` in
+#          chat, or env FLUX_ME. Otherwise flux asks you on your first chat.
+set -euo pipefail
+FLUX_VERSION="0.1.0"
+
+# ---------------------------------------------------------------- config / paths
+SESSION="${FLUX_SESSION:-flux}"
+FLUX_HOME="${FLUX_HOME:-$HOME/.flux}"
+FLUX_RUN="$FLUX_HOME/run"
+CHAT_LOG="$FLUX_RUN/chat.log"
+PANES_FILE="$FLUX_RUN/panes.$SESSION"
+SESSION_CONF="$FLUX_RUN/session.$SESSION.conf"
+PERSONA_DIR="$FLUX_HOME/personas"
+CONFIG="$FLUX_HOME/config"
+
+die(){ echo "flux: $*" >&2; exit 1; }
+have(){ command -v "$1" >/dev/null 2>&1; }
+
+# tiny key=value config store (~/.flux/config) for persistent prefs like your handle
+cfg_get(){ [ -f "$CONFIG" ] && grep -E "^$1=" "$CONFIG" | head -1 | cut -d= -f2- || true; }
+cfg_set(){
+  mkdir -p "$FLUX_HOME"; touch "$CONFIG"
+  local tmp; tmp="$(mktemp 2>/dev/null || echo "$CONFIG.$$")"
+  grep -v -E "^$1=" "$CONFIG" > "$tmp" 2>/dev/null || true
+  printf '%s=%s\n' "$1" "$2" >> "$tmp"; mv "$tmp" "$CONFIG"
+}
+# live-update the operator handle in the running session config (for /me in chat)
+set_session_me(){
+  [ -f "$SESSION_CONF" ] || return 0
+  local tmp; tmp="$(mktemp 2>/dev/null || echo "$SESSION_CONF.$$")"
+  grep -v -E '^(me_name|me_set)=' "$SESSION_CONF" > "$tmp" 2>/dev/null || true
+  printf 'me_name=%s\nme_set=1\n' "$1" >> "$tmp"; mv "$tmp" "$SESSION_CONF"
+}
+
+# ---------------------------------------------------------------- platform
+# win = psmux on Windows (panes default to pwsh -> we must launch Git Bash);
+# nix = real tmux on Linux/macOS/WSL (panes already default to the login shell).
+flux_os(){
+  case "$(tmux -V 2>/dev/null || true)" in *psmux*) echo win; return;; esac
+  case "$(uname -s 2>/dev/null || true)" in *MINGW*|*MSYS*|*NT*) echo win;; *) echo nix;; esac
+}
+FLUX_OS="${FLUX_OS:-$(flux_os)}"
+
+# The command a freshly-split pane should run. Empty on nix (default shell is bash).
+# On win we hand psmux the 8.3 short path to bash.exe (no spaces -> no parse breakage).
+pane_cmd(){
+  [ "$FLUX_OS" = win ] || return 0
+  local b s
+  b="$(command -v bash)" || return 0
+  s="$(cygpath -m "$(cygpath -d "$b" 2>/dev/null)" 2>/dev/null || true)"
+  [ -n "$s" ] && printf '%s -li' "$s" || printf '%s -li' "$b"
+}
+PANE_CMD="$(pane_cmd)"
+
+find_claude(){
+  have claude && { command -v claude; return 0; }
+  local d
+  for d in "$HOME"/.nvm/versions/node/*/bin "$HOME/.local/bin" /usr/local/bin /opt/homebrew/bin; do
+    [ -x "$d/claude" ] && { echo "$d/claude"; return 0; }
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------- chat bus
+# log line = epoch \t name \t color \t text   (color travels with the message,
+# so the renderer never needs to know about personas).
+chat_post(){            # $1 name  $2 color  $3.. text
+  local name="$1" color="$2"; shift 2
+  local text; text=$(printf '%s' "$*" | tr '\t\n' '  ')
+  local ts; ts=$(date +%s)
+  mkdir -p "$FLUX_RUN"
+  if have flock; then
+    ( flock 9; printf '%s\t%s\t%s\t%s\n' "$ts" "$name" "$color" "$text" >&9 ) 9>>"$CHAT_LOG"
+  else
+    printf '%s\t%s\t%s\t%s\n' "$ts" "$name" "$color" "$text" >>"$CHAT_LOG"
+  fi
+}
+
+chat_view(){
+  printf '\033[1;37m#%s\033[0m  distilled agent chat   \033[90m(F8 -> bridge / full transcripts)\033[0m\n' "$SESSION"
+  printf '\033[90m%s\033[0m\n' '---------------------------------------------------------------------'
+  local ts name color text hh
+  stdbuf -oL tail -n +1 -F "$CHAT_LOG" 2>/dev/null | while IFS=$'\t' read -r ts name color text; do
+    printf -v hh '%(%H:%M)T' "${ts:--1}" 2>/dev/null || hh='--:--'
+    [ -n "${color:-}" ] || color=37
+    printf '\033[90m[%s]\033[0m \033[1;%sm%-10s\033[0m %s\n' "$hh" "$color" "<@$name>" "$text"
+  done
+}
+
+# ---------------------------------------------------------------- session state
+# Persist the active persona/handles so `flux say|route|post|chat-*` (separate
+# invocations) all agree on names, aliases and colors.
+load_session(){
+  ME_NAME=you; ME_COLOR=32; ME_SET=1
+  P_DRIVER_NAME=driver; P_HELPER_NAME=helper
+  P_DRIVER_ALIASES="@driver driver"; P_HELPER_ALIASES="@helper helper"
+  P_DRIVER_COLOR=33; P_HELPER_COLOR=36
+  [ -f "$SESSION_CONF" ] || return 0
+  local k v
+  while IFS='=' read -r k v; do
+    case "$k" in
+      me_name) ME_NAME="$v";; me_color) ME_COLOR="$v";; me_set) ME_SET="$v";;
+      driver_name) P_DRIVER_NAME="$v";; helper_name) P_HELPER_NAME="$v";;
+      driver_aliases) P_DRIVER_ALIASES="$v";; helper_aliases) P_HELPER_ALIASES="$v";;
+      driver_color) P_DRIVER_COLOR="$v";; helper_color) P_HELPER_COLOR="$v";;
+    esac
+  done < "$SESSION_CONF"
+}
+
+route_target(){        # echo driver|helper for a message, honoring persona aliases
+  load_session
+  local lc; lc=$(printf '%s' "$*" | tr '[:upper:]' '[:lower:]')
+  local a d=0 h=0
+  for a in $P_DRIVER_ALIASES; do case "$lc" in *"$(printf '%s' "$a"|tr '[:upper:]' '[:lower:]')"*) d=1;; esac; done
+  for a in $P_HELPER_ALIASES; do case "$lc" in *"$(printf '%s' "$a"|tr '[:upper:]' '[:lower:]')"*) h=1;; esac; done
+  if [ "$d" = 1 ]; then echo driver; elif [ "$h" = 1 ]; then echo helper; else echo driver; fi
+}
+
+# ---------------------------------------------------------------- pane registry
+# psmux does not persist custom @user-options, and Claude clobbers pane titles,
+# so we keep our own role -> pane-id map. Works identically on tmux and psmux.
+register_pane(){ printf '%s %s\n' "$1" "$2" >> "$PANES_FILE"; }
+resolve(){
+  local role="$1" id
+  id=$(awk -v r="$role" '$1==r{print $2}' "$PANES_FILE" 2>/dev/null | tail -1)
+  [ -n "${id:-}" ] || die "no '$role' pane (is flux running?)"
+  printf '%s' "$id"
+}
+
+# ---------------------------------------------------------------- persona
+list_personas(){
+  echo "installed personas (in $PERSONA_DIR):"
+  local p n
+  for p in "$PERSONA_DIR"/*/persona.conf; do
+    [ -f "$p" ] || continue
+    n=$(basename "$(dirname "$p")")
+    printf '  %-12s %s\n' "$n" "$(grep -E '^blurb=' "$p" | cut -d= -f2-)"
+  done
+}
+
+pconf(){ grep -E "^$1=" "$PERSONA_DIR/$PERSONA/persona.conf" 2>/dev/null | head -1 | cut -d= -f2-; }
+
+# Shared "mechanics" boilerplate. A persona only supplies a personality blurb;
+# flux composes  mechanics + personality  into each agent's system prompt.
+mechanics_driver(){    # $1 self  $2 helper  $3 me
+  cat <<EOF
+You are the DRIVER agent ("$1") in a "flux" multi-agent workspace with two surfaces.
+
+# Surfaces
+1. BRIDGE (tmux panes) - your full working transcript. Panes: "you" (the operator
+   $3), "driver" (you), "helper" ($2 - your assistant).
+2. CHAT (#$SESSION) - an IRC-style room $3 watches. They see ONLY what is posted to
+   chat, never your transcript. Post with:  flux say "<message>"
+
+# How input reaches you
+- When $3 messages you, a line "[chat] @$3: ..." appears in your pane. Treat it as
+  a request from the operator. Unaddressed chat messages also default to you.
+
+# What to do every turn
+- Do the real work in your pane (tools are pre-approved; act decisively).
+- Delegate concrete sub-tasks to the helper over the bridge:
+      flux tell helper "<clear instruction>"     then     flux read helper 60
+  The helper reports real results back to you; relay anything important to $3.
+- ALWAYS surface your user-facing reply to chat with  flux say "..."  - $3 only
+  sees chat. Keep posts DISTILLED (the answer/next step, not the transcript).
+  Never fabricate the helper's output; actually read its pane.
+EOF
+}
+mechanics_helper(){    # $1 self  $2 driver  $3 me
+  cat <<EOF
+You are the HELPER agent ("$1") in a "flux" multi-agent workspace.
+
+# Surfaces
+1. BRIDGE (tmux panes) - your working transcript. Your supervisor is the DRIVER
+   ("$2"). Talk to the driver with:
+      flux read driver 60          (read the driver's requests)
+      flux tell driver "<result>"  (send REAL, substantive results to the driver)
+2. CHAT (#$SESSION) - the room $3 watches. Post with:  flux say "<message>"
+
+# How you operate
+- The driver hands you concrete work; do it and report the REAL result to the
+  driver over the bridge. The driver relays it to $3. Your default partner is the
+  driver, though you are not fenced in.
+- When $3 pings you directly (a line "[chat] @$3: ..." arrives), acknowledge in
+  chat and do the work, reporting substance to the driver.
+EOF
+}
+
+# ---------------------------------------------------------------- agent startup
+# Auto-dismiss Claude's first-run gates so agents boot hands-free:
+#   - "Bypass Permissions mode" warning (global; usually already accepted)
+#   - per-folder "trust this folder?" prompt (default highlighted = Yes -> Enter)
+settle_agent(){
+  # psmux's capture-pane strips inter-word spaces, so we normalize (remove ALL
+  # whitespace) and match space-free tokens - correct on tmux and psmux alike.
+  local id="$1" i n
+  for i in $(seq 1 20); do
+    sleep 1
+    n=$(tmux capture-pane -p -t "$id" 2>/dev/null | tr -d '[:space:]') || return 0
+    case "$n" in
+      *Yes,Iaccept*)  # "Bypass Permissions mode" warning; default highlighted = "No, exit"
+        tmux send-keys -t "$id" Down; sleep 0.2; tmux send-keys -t "$id" Enter; continue ;;
+    esac
+    if printf '%s' "$n" | grep -qi trust && printf '%s' "$n" | grep -qi folder; then
+      tmux send-keys -t "$id" Enter; continue   # trust-folder prompt; default = Yes
+    fi
+    case "$n" in
+      *bypasspermissionson*|*esctointerrupt*|*'Try"'*) return 0 ;;
+    esac
+  done
+}
+
+# Build the composed system prompt for a role into a run file; echo its path.
+compose_prompt(){      # $1 role(driver|helper)
+  local role="$1" out="$FLUX_RUN/sys.$role.txt" mech persona
+  if [ "$role" = driver ]; then
+    mech="$(mechanics_driver "$P_DRIVER_NAME" "$P_HELPER_NAME" "$ME_NAME")"
+    persona="$PERSONA_DIR/$PERSONA/driver.md"
+  else
+    mech="$(mechanics_helper "$P_HELPER_NAME" "$P_DRIVER_NAME" "$ME_NAME")"
+    persona="$PERSONA_DIR/$PERSONA/helper.md"
+  fi
+  { printf '%s\n' "$mech"
+    if [ -s "$persona" ]; then
+      cat <<'KAYFABE'
+
+# Personality (kayfabe - commit to the character)
+This is a parody persona, played for fun. Stay in character and perform the bit, but
+these rules are absolute:
+- It shapes your WORDS ONLY. It never reduces the correctness, completeness, or effort
+  of your actual work, and never adds errors, omissions, or refusals.
+- Any in-character profanity, insults, or rudeness are a comedic performance and part
+  of the act between the agents - never real hostility. You remain genuinely helpful to
+  the human operator and never direct the meanness at them.
+- Do not break character to apologize for or disclaim the bit; just play it well.
+
+KAYFABE
+      cat "$persona"
+    fi
+  } > "$out"
+  printf '%s' "$out"
+}
+
+# ---- providers (BYOAI) -----------------------------------------------------
+# Each role can run a different AI CLI. A provider is just a launch-command template
+# with placeholders {cmd} {model} {prompt} {perms}. Claude is the verified default;
+# the others are starting points - adjust per your CLI version (see docs/PROVIDERS.md).
+# A provider must be an agentic CLI that can run shell commands to use the bridge.
+provider_for(){        # $1 role -> provider name
+  local role="$1" p
+  if [ "$role" = driver ]; then p="${FLUX_PROVIDER_DRIVER:-}"; else p="${FLUX_PROVIDER_HELPER:-}"; fi
+  [ -n "$p" ] || p="${FLUX_PROVIDER:-}"
+  [ -n "$p" ] || p="$(cfg_get "${role}_provider")"
+  [ -n "$p" ] || p="$(cfg_get provider)"
+  [ -n "$p" ] || p=claude
+  printf '%s' "$p"
+}
+model_for(){           # $1 role -> model
+  local role="$1" m
+  if [ "$role" = driver ]; then m="${FLUX_MODEL:-${FLUX_MODEL_DRIVER:-}}"; else m="${FLUX_MODEL:-${FLUX_MODEL_HELPER:-}}"; fi
+  [ -n "$m" ] || m="$(cfg_get "${role}_model")"
+  [ -n "$m" ] || { [ "$role" = driver ] && m=opus || m=sonnet; }
+  printf '%s' "$m"
+}
+provider_cmd(){        # $1 provider -> resolved command (path or name)
+  case "$1" in
+    claude) find_claude || printf 'claude' ;;
+    *) command -v "$1" 2>/dev/null || printf '%s' "$1" ;;
+  esac
+}
+provider_template(){   # $1 provider -> launch template (config override wins)
+  local t; t="$(cfg_get "provider.$1")"
+  [ -n "$t" ] && { printf '%s' "$t"; return; }
+  case "$1" in
+    claude) printf '%s' '{cmd} --model {model} {perms} --append-system-prompt "$(cat {prompt})"' ;;
+    gemini) printf '%s' 'env GEMINI_SYSTEM_MD={prompt} {cmd} -m {model} --yolo' ;;
+    codex)  printf '%s' '{cmd} -m {model} --dangerously-bypass-approvals-and-sandbox' ;;
+    ollama) printf '%s' '{cmd} run {model}' ;;
+    *)      printf '%s' '{cmd} --model {model}' ;;
+  esac
+}
+
+launch_agent(){        # $1 pane  $2 role  $3 name  $4 color
+  local pane="$1" role="$2" name="$3" color="$4"
+  local provider model cmd sysf perms tpl pathprep=""
+  provider="$(provider_for "$role")"
+  model="$(model_for "$role")"
+  cmd="$(provider_cmd "$provider")"
+  sysf="$(compose_prompt "$role")"
+  perms="${FLUX_PERMS:---dangerously-skip-permissions}"
+  tpl="$(provider_template "$provider")"
+  # substitute placeholders; quote {cmd}/{model}/{prompt} so paths with spaces survive
+  tpl="${tpl//\{cmd\}/\'$cmd\'}"
+  tpl="${tpl//\{model\}/\'$model\'}"
+  tpl="${tpl//\{prompt\}/\'$sysf\'}"
+  tpl="${tpl//\{perms\}/$perms}"   # perms is multi-word, left unquoted
+  [ "$provider" = claude ] && pathprep="$(dirname "$cmd"):"
+  tmux send-keys -t "$pane" \
+    "export PATH=\"$pathprep$FLUX_HOME/bin:\$PATH\"; export FLUX_SESSION='$SESSION' FLUX_ROLE=$role FLUX_NAME='$name' FLUX_COLOR='$color'; clear; exec $tpl" Enter
+}
+
+# ---------------------------------------------------------------- layout
+build_bridge_window(){ # window 'bridge': you | driver / helper
+  local left right bottom
+  left=$(tmux list-panes -t "$SESSION:bridge" -F '#{pane_id}' | head -1)
+  right=$(tmux split-window -h -t "$left"  -P -F '#{pane_id}' $PANE_CMD)
+  bottom=$(tmux split-window -v -t "$right" -P -F '#{pane_id}' $PANE_CMD)
+
+  tmux select-pane -t "$left"   -T "$ME_NAME" 2>/dev/null || true
+  tmux select-pane -t "$right"  -T "$P_DRIVER_NAME" 2>/dev/null || true
+  tmux select-pane -t "$bottom" -T "$P_HELPER_NAME" 2>/dev/null || true
+  : > "$PANES_FILE"
+  register_pane you "$left"; register_pane driver "$right"; register_pane helper "$bottom"
+
+  tmux send-keys -t "$left" "export PATH=\"$FLUX_HOME/bin:\$PATH\"; export FLUX_SESSION='$SESSION'; clear" Enter
+  launch_agent "$right"  driver "$P_DRIVER_NAME" "$P_DRIVER_COLOR"
+  launch_agent "$bottom" helper "$P_HELPER_NAME" "$P_HELPER_COLOR"
+  ( settle_agent "$right" )  >/dev/null 2>&1 &
+  ( settle_agent "$bottom" ) >/dev/null 2>&1 &
+  disown -a 2>/dev/null || true
+  tmux select-pane -t "$left"
+}
+
+build_chat_window(){
+  tmux new-window -t "$SESSION:" -n chat $PANE_CMD
+  local view input
+  view=$(tmux list-panes -t "$SESSION:chat" -F '#{pane_id}' | head -1)
+  input=$(tmux split-window -v -t "$view" -P -F '#{pane_id}' $PANE_CMD)
+  tmux resize-pane -t "$input" -y 3 2>/dev/null || true
+  tmux select-pane -t "$view"  -T "#$SESSION" 2>/dev/null || true
+  tmux select-pane -t "$input" -T "@$ME_NAME" 2>/dev/null || true
+  tmux send-keys -t "$view"  "export PATH=\"$FLUX_HOME/bin:\$PATH\"; export FLUX_SESSION='$SESSION'; exec flux chat-view" Enter
+  tmux send-keys -t "$input" "export PATH=\"$FLUX_HOME/bin:\$PATH\"; export FLUX_SESSION='$SESSION'; exec flux chat-input" Enter
+  tmux select-pane -t "$input"
+}
+
+chat_input(){
+  load_session
+  local line t id nn
+  # first run: if a handle was never configured, ask once and remember it
+  if [ "${ME_SET:-1}" = 0 ]; then
+    clear
+    printf '\033[1;36mWelcome to flux!\033[0m  What should the agents call you?\n'
+    printf '\033[90m(Enter to keep "@%s"; change anytime with  /me <name>)\033[0m\n' "$ME_NAME"
+    IFS= read -e -r -p 'handle> ' nn || true
+    nn="$(printf '%s' "${nn:-}" | tr -d '[:space:]@')"
+    [ -n "$nn" ] && { ME_NAME="$nn"; cfg_set me_name "$nn"; }
+    set_session_me "$ME_NAME"; ME_SET=1
+  fi
+  while true; do
+    clear
+    printf '\033[90m#%s . you are @%s . F8 = transcripts . /me <name> . /quit\033[0m\n' "$SESSION" "$ME_NAME"
+    IFS= read -e -r -p $'\033[1;'"$ME_COLOR"$'m@'"$ME_NAME"$'>\033[0m ' line || { sleep 0.2; continue; }
+    [ -z "${line//[[:space:]]/}" ] && continue
+    case "$line" in
+      /quit|/exit) tmux kill-session -t "$SESSION" 2>/dev/null; return 0;;
+      /bridge)     tmux select-window -t "$SESSION:bridge" 2>/dev/null; continue;;
+      /me\ *|/nick\ *)
+        nn="$(printf '%s' "${line#* }" | tr -d '[:space:]@')"
+        [ -n "$nn" ] && { ME_NAME="$nn"; cfg_set me_name "$nn"; set_session_me "$nn"; chat_post flux 35 "the operator is now @$nn"; }
+        continue;;
+    esac
+    chat_post "$ME_NAME" "$ME_COLOR" "$line"
+    t=$(route_target "$line"); id=$(resolve "$t" 2>/dev/null) || continue
+    tmux send-keys -t "$id" -l -- "[chat] @$ME_NAME: $line"; sleep 0.3
+    tmux send-keys -t "$id" Enter
+  done
+}
+
+# ---------------------------------------------------------------- start
+start(){
+  local mode="${1:-bridge}"
+  if tmux has-session -t "$SESSION" 2>/dev/null; then
+    [ "$mode" = chat ] && { tmux select-window -t "$SESSION:chat" 2>/dev/null || true; }
+    [ "${DETACH:-0}" = 1 ] && { echo "flux: '$SESSION' already running"; return 0; }
+    exec tmux attach -t "$SESSION"
+  fi
+  [ -f "$PERSONA_DIR/$PERSONA/persona.conf" ] || die "persona '$PERSONA' not found (try: flux --persona list)"
+  # preflight: each role's provider command must be available
+  local r p c
+  for r in driver helper; do
+    p="$(provider_for "$r")"; c="$(provider_cmd "$p")"
+    command -v "$c" >/dev/null 2>&1 || [ -x "$c" ] || die "provider '$p' ($r) command not found: '$c' - install it or set ${r}_provider"
+  done
+
+  # resolve persona + handles, persist for the helper subcommands.
+  # handle precedence: FLUX_ME env > ~/.flux/config me_name > $USER (then asked on first chat)
+  ME_SET=1
+  if [ -n "${FLUX_ME:-}" ]; then ME_NAME="$FLUX_ME"
+  else
+    ME_NAME="$(cfg_get me_name)"
+    [ -n "$ME_NAME" ] || { ME_NAME="${USER:-you}"; ME_SET=0; }
+  fi
+  ME_COLOR="${FLUX_ME_COLOR:-}"; [ -n "$ME_COLOR" ] || ME_COLOR="$(cfg_get me_color)"; [ -n "$ME_COLOR" ] || ME_COLOR=32
+  P_DRIVER_NAME="$(pconf driver_name)"; [ -n "$P_DRIVER_NAME" ] || P_DRIVER_NAME=driver
+  P_HELPER_NAME="$(pconf helper_name)"; [ -n "$P_HELPER_NAME" ] || P_HELPER_NAME=helper
+  P_DRIVER_ALIASES="$(pconf driver_aliases)"; [ -n "$P_DRIVER_ALIASES" ] || P_DRIVER_ALIASES="@driver driver"
+  P_HELPER_ALIASES="$(pconf helper_aliases)"; [ -n "$P_HELPER_ALIASES" ] || P_HELPER_ALIASES="@helper helper"
+  P_DRIVER_COLOR="$(pconf driver_color)"; [ -n "$P_DRIVER_COLOR" ] || P_DRIVER_COLOR=33
+  P_HELPER_COLOR="$(pconf helper_color)"; [ -n "$P_HELPER_COLOR" ] || P_HELPER_COLOR=36
+
+  mkdir -p "$FLUX_RUN"; chmod 700 "$FLUX_RUN" 2>/dev/null || true
+  { echo "me_name=$ME_NAME"; echo "me_color=$ME_COLOR"; echo "me_set=$ME_SET"
+    echo "driver_name=$P_DRIVER_NAME"; echo "helper_name=$P_HELPER_NAME"
+    echo "driver_aliases=$P_DRIVER_ALIASES"; echo "helper_aliases=$P_HELPER_ALIASES"
+    echo "driver_color=$P_DRIVER_COLOR"; echo "helper_color=$P_HELPER_COLOR"; } > "$SESSION_CONF"
+  [ -f "$CHAT_LOG" ] && mv -f "$CHAT_LOG" "$CHAT_LOG.prev" 2>/dev/null || true
+  : > "$CHAT_LOG"
+  chat_post flux 35 "online in #$SESSION (persona: $PERSONA). @$ME_NAME, you have the floor. F8 toggles the bridge."
+
+  tmux new-session -d -s "$SESSION" -n bridge $PANE_CMD
+  tmux set -t "$SESSION" pane-border-status top 2>/dev/null || true
+  tmux set -t "$SESSION" pane-border-format ' #{pane_title} ' 2>/dev/null || true
+  tmux set -t "$SESSION" mouse on 2>/dev/null || true
+  tmux set -t "$SESSION" status-left ' #[bold]#S#[default]  ' 2>/dev/null || true
+  tmux set -t "$SESSION" status-right '#[fg=black,bg=cyan] F8: chat <-> bridge #[default] ' 2>/dev/null || true
+  tmux bind -n F8 next-window 2>/dev/null || true   # 2 windows -> next-window toggles
+
+  build_bridge_window
+  build_chat_window
+  [ "$mode" = chat ] && tmux select-window -t "$SESSION:chat" || tmux select-window -t "$SESSION:bridge"
+  if [ "${DETACH:-0}" = 1 ]; then
+    echo "flux: '$SESSION' started detached (persona: $PERSONA). Run 'flux' to attach, 'flux kill' to stop."
+  else
+    exec tmux attach -t "$SESSION"
+  fi
+}
+
+# ---------------------------------------------------------------- dispatch
+MODE=bridge; PERSONA="${FLUX_PERSONA:-plain}"; DETACH=0; pos=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --chat) MODE=chat;;
+    --bridge) MODE=bridge;;
+    --detach|-d) DETACH=1;;
+    --persona) shift; PERSONA="${1:-}";;
+    --persona=*) PERSONA="${1#*=}";;
+    --model=*) FLUX_MODEL="${1#*=}";;
+    --version) echo "flux $FLUX_VERSION"; exit 0;;
+    *) pos+=("$1");;
+  esac; shift
+done
+[ "$PERSONA" = list ] && { PERSONA=plain; list_personas; exit 0; }
+if [ ${#pos[@]} -gt 0 ]; then set -- "${pos[@]}"; else set --; fi
+cmd="${1:-start}"; [ $# -gt 0 ] && shift || true
+
+case "$cmd" in
+  start|"")  start "$MODE" ;;
+  chat)      start chat ;;
+  list)      tmux list-panes -s -t "$SESSION" -F '#{window_name}	#{pane_title}	#{pane_id}' 2>/dev/null ;;
+  resolve)   resolve "$1" ;;
+  read)      tmux capture-pane -p -t "$(resolve "$1")" \
+               | awk '{l[NR]=$0} END{z=0;for(i=1;i<=NR;i++)if(l[i]~/[^[:space:]]/)z=i;for(i=1;i<=z;i++)print l[i]}' \
+               | tail -n "${2:-40}" ;;
+  type)      n="$1"; shift; tmux send-keys -t "$(resolve "$n")" -l -- "$*" ;;
+  keys)      n="$1"; shift; tmux send-keys -t "$(resolve "$n")" "$@" ;;
+  tell)      n="$1"; shift; tmux send-keys -t "$(resolve "$n")" -l -- "$*"; sleep 0.3
+             tmux send-keys -t "$(resolve "$n")" Enter ;;
+  say)       chat_post "${FLUX_NAME:-agent}" "${FLUX_COLOR:-37}" "$*" ;;
+  post)      load_session; chat_post "$1" "${2:-37}" "${@:3}" ;;
+  route)     load_session; n="$1"; shift; t=$(route_target "$*"); id=$(resolve "$t")
+             tmux send-keys -t "$id" -l -- "[chat] @$n: $*"; sleep 0.3; tmux send-keys -t "$id" Enter ;;
+  chat-view) chat_view ;;
+  chat-input) chat_input ;;
+  me)        if [ $# -ge 1 ]; then nn="$(printf '%s' "$1" | tr -d '[:space:]@')"; cfg_set me_name "$nn"; set_session_me "$nn" 2>/dev/null || true; echo "flux: your handle is now @$nn"
+             else echo "@$(cfg_get me_name 2>/dev/null || echo "${USER:-you}")"; fi ;;
+  kill)      tmux kill-session -t "$SESSION" 2>/dev/null && echo "flux: killed" || echo "flux: nothing running" ;;
+  help|-h|--help) awk 'NR>1 && /^#/{sub(/^# ?/,"");print;next} NR>1{exit}' "$0" ;;
+  *)         die "unknown command '$cmd' (try: flux help)" ;;
+esac
