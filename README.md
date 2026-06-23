@@ -6,6 +6,8 @@ terminal into a driver agent and a helper agent; you either watch the full trans
 or drop into a distilled chat. Works on Linux/macOS (tmux), WSL, and Windows natively
 (psmux).
 
+<p align="center"><img src="docs/img/chat-droids.png" width="760" alt="flux chat view running the droids persona"></p>
+
 ```
   bridge view                      chat view  (flux --chat)
   +------------+--------------+     +-----------------------------+
@@ -97,6 +99,8 @@ write your own.
 
 Bundled: `plain` (neutral), `droids`, `asgard`, `rickandmorty`, `adventuretime`,
 `bakerstreet`, `xfiles`.
+
+<p align="center"><img src="docs/img/chat-rick.png" width="760" alt="flux chat view running the rickandmorty persona"></p>
 
 Trademark note: the named character personas are provided for personal use and parody.
 The names and voices of well-known characters may be trademarked. If you publish a fork
