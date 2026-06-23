@@ -31,7 +31,7 @@ FLUX_VERSION="0.1.0"
 SESSION="${FLUX_SESSION:-flux}"
 FLUX_HOME="${FLUX_HOME:-$HOME/.flux}"
 FLUX_RUN="$FLUX_HOME/run"
-CHAT_LOG="$FLUX_RUN/chat.log"
+CHAT_LOG="$FLUX_RUN/chat.$SESSION.log"   # per-session: concurrent flux sessions never collide
 PANES_FILE="$FLUX_RUN/panes.$SESSION"
 SESSION_CONF="$FLUX_RUN/session.$SESSION.conf"
 PERSONA_DIR="$FLUX_HOME/personas"
@@ -193,9 +193,10 @@ You are the DRIVER agent ("$1") in a "flux" multi-agent workspace with two surfa
       flux tell helper "<clear instruction>"     then     flux read helper 60
   The helper is a full participant too - it posts to chat itself; still relay anything
   it hands you privately that $3 should see.
-- ALWAYS surface your user-facing reply to chat with  flux say "..."  - $3 only
-  sees chat. Keep posts DISTILLED (the answer/next step, not the transcript).
-  Never fabricate the helper's output; actually read its pane.
+- ALWAYS surface your user-facing reply to chat with  flux say "..."  - $3 only sees
+  chat. Keep every chat post SHORT: about 20-30 words, one or two pithy sentences in
+  character - never a wall of text. Detail stays in your pane, not chat. Never
+  fabricate the helper's output; actually read its pane.
 EOF
 }
 mechanics_helper(){    # $1 self  $2 driver  $3 me
@@ -212,6 +213,8 @@ You are the HELPER agent ("$1") in a "flux" multi-agent workspace.
 - You are a peer, not a relay. Talk freely in CHAT with  flux say "..." : answer $3
   directly when addressed, chime in, and share your own results. $3 only sees chat,
   so put anything you want them to read there.
+- Keep every chat post SHORT: about 20-30 words, one or two pithy sentences in
+  character - never a wall of text.
 - Collaborate with the driver over the bridge when it helps - take work it delegates,
   trade findings, divide the task. Use whichever surface fits: speak to $3 in chat,
   coordinate with the driver on the bridge.
@@ -358,7 +361,7 @@ build_chat_window(){
   local view input
   view=$(tmux list-panes -t "$SESSION:chat" -F '#{pane_id}' | head -1)
   input=$(tmux split-window -v -t "$view" -P -F '#{pane_id}' $PANE_CMD)
-  tmux resize-pane -t "$input" -y 3 2>/dev/null || true
+  tmux resize-pane -t "$input" -y 5 2>/dev/null || true
   tmux select-pane -t "$view"  -T "#$SESSION" 2>/dev/null || true
   tmux select-pane -t "$input" -T "@$ME_NAME" 2>/dev/null || true
   tmux send-keys -t "$view"  "export PATH=\"$FLUX_HOME/bin:\$PATH\"; export FLUX_HOME='$FLUX_HOME' FLUX_SESSION='$SESSION'; exec flux chat-view" Enter
@@ -382,7 +385,7 @@ chat_input(){
   while true; do
     clear
     printf '\033[90m#%s . you are @%s . F8 = transcripts . /me <name> . /quit\033[0m\n' "$SESSION" "$ME_NAME"
-    IFS= read -e -r -p $'\033[1;'"$ME_COLOR"$'m@'"$ME_NAME"$'>\033[0m ' line || { sleep 0.2; continue; }
+    IFS= read -e -r -p "@$ME_NAME> " line || { sleep 0.2; continue; }
     [ -z "${line//[[:space:]]/}" ] && continue
     case "$line" in
       /quit|/exit) tmux kill-session -t "$SESSION" 2>/dev/null; return 0;;
@@ -465,7 +468,7 @@ while [ $# -gt 0 ]; do
     --chat) MODE=chat;;
     --bridge) MODE=bridge;;
     --detach|-d) DETACH=1;;
-    --persona) shift; PERSONA="${1:-}";;
+    --persona) shift; PERSONA="${1:-}"; PERSONA="${PERSONA#--}";;
     --persona=*) PERSONA="${1#*=}";;
     --model=*) FLUX_MODEL="${1#*=}";;
     --version) echo "flux $FLUX_VERSION"; exit 0;;
